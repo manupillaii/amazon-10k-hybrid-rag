@@ -1,0 +1,21 @@
+# Environment & secrets
+.env
+.env.*
+*.pem
+*.key
+
+# Python & Jupyter / Colab
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.ipynb_checkpoints/
+
+# Local data / large artifacts / OS files
+data/raw/
+*.pdf
+.DS_Store
+Thumbs.db

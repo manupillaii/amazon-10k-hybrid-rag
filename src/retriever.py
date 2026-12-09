@@ -4,9 +4,9 @@ from typing import Any, Callable, Dict, List, Optional
 def rewrite_query(query: str, llm_invoke: Callable[[str], str]) -> str:
     """Rewrite a user query into a more search-friendly query for 10-K retrieval."""
     prompt = (
-        "Rewrite the following question into a concise, specific search query "
-        "for retrieving facts or financial tables from an SEC 10-K filing. "
-        "Return only the rewritten query.\n\n"
+        "Rewrite the user's question as a clear, specific search query for finding the answer "
+        "in a long document. Expand abbreviations, add the key terms a formal document would use, "
+        "and keep it to one sentence. Return ONLY the query.\n\n"
         f"Question: {query}"
     )
     rewritten = llm_invoke(prompt).strip()

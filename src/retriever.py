@@ -63,32 +63,37 @@ def retrieve_hybrid(
 
 def retrieve_docs(
     query: str,
-    mode: str,
-    top_k: int,
-    vector_store: Any,
+    mode: str = "hybrid",
+    top_k: int = 10,
+    vector_store: Any = None,
     bm25_retriever: Any = None,
-    rerank_fn: Optional[Callable[[str, List[Any], int], List[Any]]] = None,
+    rerank_fn: Optional[Callable[[str, List[Any], int], Tuple[List[Any], List[Optional[float]]]]] = None,
     llm_invoke: Optional[Callable[[str], str]] = None,
-) -> List[Any]:
-    """Dispatch retrieval across 'vector', 'rewrite+rerank', and 'hybrid' modes."""
+) -> Tuple[List[Any], str, List[Optional[float]]]:
+    """Return (docs, search_query, scores) for 'vector', 'rewrite+rerank', and 'hybrid'."""
+    search_query = query
+
     if mode == "vector":
-        return retrieve_vector(query, vector_store=vector_store, top_k=top_k)
+        docs = retrieve_vector(query, vector_store=vector_store, top_k=top_k)
+        scores: List[Optional[float]] = [None] * len(docs)
+        return docs, search_query, scores
 
     if mode == "rewrite+rerank":
-        search_query = (
-            rewrite_query(query, llm_invoke) if llm_invoke is not None else query
-        )
+        if llm_invoke is not None:
+            search_query = rewrite_query(query, llm_invoke)
         candidates = retrieve_vector(
             search_query, vector_store=vector_store, top_k=max(top_k * 2, 16)
         )
         if rerank_fn is not None:
-            return rerank_fn(query, candidates, top_k)
-        return candidates[:top_k]
+            docs, scores = rerank_fn(query, candidates, top_k)
+            return docs, search_query, scores
+        docs = candidates[:top_k]
+        return docs, search_query, [None] * len(docs)
 
     if mode == "hybrid":
         if bm25_retriever is None:
             raise ValueError("bm25_retriever is required for mode='hybrid'")
-        return retrieve_hybrid(
+        docs, search_query, scores = retrieve_hybrid(
             query=query,
             vector_store=vector_store,
             bm25_retriever=bm25_retriever,
@@ -97,5 +102,6 @@ def retrieve_docs(
             use_rewrite=True,
             llm_invoke=llm_invoke,
         )
+        return docs, search_query, scores
 
     raise ValueError(f"Unsupported retrieval mode: {mode}")

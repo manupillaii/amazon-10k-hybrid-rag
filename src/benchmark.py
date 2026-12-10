@@ -1,118 +1,202 @@
+from __future__ import annotations
+
 import re
-from typing import Any, Callable, Dict, List, Optional, Tuple
+import time
+from pathlib import Path
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence
+
 import pandas as pd
 
-
-def normalize(text: str) -> str:
-    """Lowercase and collapse whitespace/punctuation spacing for resilient matching."""
-    text = text.lower()
-    text = re.sub(r"\s+", " ", text)
-    return text.strip()
+from retriever import retrieve_docs
 
 
-def check_answer(ans: str, expected: Any, is_unanswerable: bool = False) -> bool:
-    """Evaluate generated answer against expected list/string or abstention behavior."""
-    norm_ans = normalize(ans)
+def format_doc_label(doc: Any) -> str:
+    """Format a document's source name and 1-based page number if present."""
+    metadata = getattr(doc, "metadata", {}) or {}
+    page = metadata.get("page")
+    source_name = Path(str(metadata.get("source", "?"))).name
+    if isinstance(page, int):
+        return f"{source_name}, p.{page + 1}"
+    return source_name
 
-    if is_unanswerable:
-        abstain_markers = [
-            "i don't know",
-            "do not know",
+
+def normalize_text(text: str) -> str:
+    """Lowercase and collapse whitespace/punctuation for lightweight matching."""
+    cleaned = re.sub(r"[^a-z0-9\s]+", " ", (text or "").lower())
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _extract_answer_text(raw_answer: Any) -> str:
+    """Extract string content from strings or LangChain message objects."""
+    if hasattr(raw_answer, "content"):
+        content = raw_answer.content
+        if isinstance(content, list):
+            return " ".join(
+                item.get("text", str(item)) if isinstance(item, dict) else str(item)
+                for item in content
+            ).strip()
+        return str(content).strip()
+    return str(raw_answer).strip()
+
+
+def _default_answer_check(answer: str, expected_answer: Optional[str], answerable: bool) -> bool:
+    """Default heuristic checker; pass a custom `answer_check_fn` for stricter grading."""
+    norm_ans = normalize_text(answer)
+    if not answerable:
+        refusal_phrases = (
             "not mentioned",
-            "no mention",
+            "does not mention",
             "not provided",
-            "does not contain",
-            "not contain",
             "cannot be determined",
-            "not available",
-            "not explicitly stated",
-        ]
-        return any(marker in norm_ans for marker in abstain_markers)
+            "no information",
+            "not found in the provided context",
+            "insufficient information",
+        )
+        return any(phrase in norm_ans for phrase in refusal_phrases)
 
-    if isinstance(expected, list):
-        parts = [normalize(str(p)) for p in expected]
-    else:
-        parts = [normalize(p) for p in str(expected).split(",") if p.strip()]
+    if not expected_answer:
+        return bool(norm_ans)
 
-    return all(part in norm_ans for part in parts)
+    expected_tokens = [tok for tok in normalize_text(expected_answer).split() if len(tok) > 2]
+    if not expected_tokens:
+        return normalize_text(expected_answer) in norm_ans
+    overlap = sum(1 for tok in expected_tokens if tok in norm_ans) / len(expected_tokens)
+    return overlap >= 0.5
 
 
-def find_snippet_rank(docs: List[Any], snip: Optional[str]) -> Optional[int]:
-    """Return 1-based rank of first chunk containing snip, or None if not found."""
-    if not snip:
+def _find_snippet_rank(docs: Sequence[Any], snippet: Optional[str]) -> Optional[int]:
+    """Return 1-based rank of the first retrieved doc containing `snippet`, or None."""
+    if not snippet:
         return None
-    norm_snip = normalize(snip)
+    norm_snip = normalize_text(snippet)
+    if not norm_snip:
+        return None
     for idx, doc in enumerate(docs, start=1):
         content = getattr(doc, "page_content", str(doc))
-        if norm_snip in normalize(content):
+        if norm_snip in normalize_text(content):
             return idx
     return None
 
 
+def _build_context(docs: Sequence[Any]) -> str:
+    return "\n\n".join(
+        f"[{format_doc_label(doc)}]\n{getattr(doc, 'page_content', str(doc))}"
+        for doc in docs
+    )
+
+
 def run_benchmark(
-    test_set: List[Dict[str, Any]],
-    modes: List[str],
-    top_k: int,
-    retrieve_fn: Callable[[str, str, int], List[Any]],
-    generate_fn: Callable[[str, List[Any]], str],
-) -> Tuple[pd.DataFrame, pd.DataFrame]:
-    """Run benchmark across modes and return (summary_df, details_df)."""
+    test_set: Sequence[Dict[str, Any]],
+    modes: Sequence[str] = ("vector", "rewrite+rerank", "hybrid"),
+    top_k: int = 8,
+    vector_store: Any = None,
+    bm25_retriever: Any = None,
+    rerank_fn: Optional[Callable[[str, List[Any], int], Any]] = None,
+    llm_invoke: Optional[Callable[[str], Any]] = None,
+    answer_chain: Any = None,
+    answer_check_fn: Optional[Callable[[str, Optional[str], bool], bool]] = None,
+    retrieve_fn: Callable[..., Any] = retrieve_docs,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Run retrieval and optional generation across `modes` and `top_k`.
+
+    Returns `(summary_df, details_df)`.
+    Each item in `test_set` may include:
+      - `q` (or `question`): query string
+      - `ans` (or `expected_answer`): reference answer string
+      - `snip` (or `snippet`): expected supporting text snippet
+      - `answerable` (optional bool, defaults to True when `ans` is non-empty)
+    """
     rows: List[Dict[str, Any]] = []
-    total_items = len(test_set)
+    checker = answer_check_fn or _default_answer_check
 
     for mode in modes:
         for idx, item in enumerate(test_set, start=1):
-            q_num = item.get("q#", idx)
-            question = item["q"]
-            q_type = item.get("type", "answerable")
-            is_unanswerable = q_type == "unanswerable"
+            question = item.get("q") or item.get("question") or ""
+            expected_ans = item.get("ans") if "ans" in item else item.get("expected_answer")
+            snippet = item.get("snip") if "snip" in item else item.get("snippet")
+            answerable = item.get("answerable", bool(expected_ans and str(expected_ans).strip()))
 
-            docs = retrieve_fn(question, mode, top_k)
-            ans = generate_fn(question, docs)
+            start_t = time.perf_counter()
+            docs, search_query, scores = retrieve_fn(
+                question,
+                mode=mode,
+                top_k=top_k,
+                vector_store=vector_store,
+                bm25_retriever=bm25_retriever,
+                rerank_fn=rerank_fn,
+                llm_invoke=llm_invoke,
+            )
+            elapsed_s = time.perf_counter() - start_t
 
-            rank = None if is_unanswerable else find_snippet_rank(docs, item.get("snip"))
-            hit = None if is_unanswerable else (rank is not None)
-            ans_ok = check_answer(ans, item.get("ans", ""), is_unanswerable=is_unanswerable)
+            snippet_rank = _find_snippet_rank(docs, snippet)
+            snippet_hit = snippet_rank is not None
+            mrr_at_k = (1.0 / snippet_rank) if snippet_rank is not None else 0.0
+
+            answer_text = ""
+            answer_correct: Optional[bool] = None
+            if answer_chain is not None:
+                context = _build_context(docs)
+                if hasattr(answer_chain, "invoke"):
+                    raw_ans = answer_chain.invoke({"context": context, "question": question})
+                elif callable(answer_chain):
+                    raw_ans = answer_chain(context, question)
+                else:
+                    raise TypeError("answer_chain must have .invoke() or be callable.")
+                answer_text = _extract_answer_text(raw_ans)
+                answer_correct = checker(answer_text, expected_ans, bool(answerable))
+
+            top_score = next((s for s in scores if s is not None), None)
 
             rows.append(
                 {
                     "mode": mode,
                     "top_k": top_k,
-                    "q#": q_num,
-                    "type": q_type,
-                    "hit": hit,
-                    "rank": float(rank) if rank is not None else float("nan"),
-                    "ans_ok": ans_ok,
+                    "qid": item.get("id", idx),
                     "question": question,
-                    "ans_preview": ans[:160],
+                    "search_query": search_query,
+                    "answerable": bool(answerable),
+                    "num_docs": len(docs),
+                    "top_score": top_score,
+                    "snippet_hit": snippet_hit,
+                    "snippet_rank": snippet_rank,
+                    "mrr": mrr_at_k,
+                    "answer_correct": answer_correct,
+                    "latency_s": round(elapsed_s, 4),
+                    "answer": answer_text,
+                    "expected_answer": expected_ans,
                 }
             )
-            print(f"[{mode} k={top_k}] {idx}/{total_items} done")
 
     details_df = pd.DataFrame(rows)
-    summary_rows: List[Dict[str, Any]] = []
-
-    for mode, grp in details_df.groupby("mode", sort=False):
-        ans_grp = grp[grp["type"] != "unanswerable"]
-        unans_grp = grp[grp["type"] == "unanswerable"]
-
-        hit_rate = ans_grp["hit"].astype(bool).mean() if len(ans_grp) else float("nan")
-        valid_ranks = ans_grp["rank"].dropna()
-        mrr = (1.0 / valid_ranks).mean() if len(ans_grp) else float("nan")
-        ans_acc = ans_grp["ans_ok"].astype(bool).mean() if len(ans_grp) else float("nan")
-        abstain_rate = (
-            unans_grp["ans_ok"].astype(bool).mean() if len(unans_grp) else float("nan")
+    if details_df.empty:
+        summary_df = pd.DataFrame(
+            columns=[
+                "mode",
+                "top_k",
+                "questions",
+                "snippet_hit_rate",
+                "mrr",
+                "answer_accuracy",
+                "avg_latency_s",
+            ]
         )
+        return summary_df, details_df
 
+    grouped = details_df.groupby(["mode", "top_k"], sort=False)
+    summary_rows: List[Dict[str, Any]] = []
+    for (mode_val, k_val), grp in grouped:
+        acc_series = grp["answer_correct"].dropna()
         summary_rows.append(
             {
-                "mode": mode,
-                "top_k": top_k,
-                f"Hit@{top_k}": round(float(hit_rate), 3),
-                f"MRR@{top_k}": round(float(mrr), 3),
-                "Ans_Acc": round(float(ans_acc), 3),
-                "Abstain_Rate": round(float(abstain_rate), 3),
+                "mode": mode_val,
+                "top_k": k_val,
+                "questions": len(grp),
+                "snippet_hit_rate": round(float(grp["snippet_hit"].mean()), 4),
+                "mrr": round(float(grp["mrr"].mean()), 4),
+                "answer_accuracy": round(float(acc_series.mean()), 4) if not acc_series.empty else None,
+                "avg_latency_s": round(float(grp["latency_s"].mean()), 4),
             }
         )
 
-    return pd.DataFrame(summary_rows), details_df
+    summary_df = pd.DataFrame(summary_rows)
+    return summary_df, details_df
